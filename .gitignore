@@ -8,3 +8,7 @@ __pycache__/
 output/
 node_modules/
 demo-video/
+
+# Rendered demo videos, except the submitted one
+demo/*.mp4
+!demo/ARGUS-demo.mp4

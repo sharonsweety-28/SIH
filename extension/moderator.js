@@ -1,6 +1,13 @@
-// Argus on YouTube, Reddit, Instagram and (opt-in) WhatsApp Web: catches the site's
-// Post/Comment/Reply/Send click (and the key that sends) before the site sees it,
-// checks the text, and only lets it through when it's allowed.
+// Argus in every text box you write in, like a spell-checker for harm: YouTube, Reddit,
+// Instagram, WhatsApp Web, X, Facebook, Messenger, LinkedIn, Discord, Telegram, Gmail, and
+// any other site. While you type, a badge in the box shows how it reads; click it for the
+// reason and a better way to say it. When you send, it catches the site's Post/Comment/
+// Reply/Send click (and the key that sends) before the site sees it, checks the text, and
+// only lets it through when it's allowed.
+//
+// Never in password, email, number or search fields (only real text areas and rich-text
+// boxes are watched). Messages and unknown sites are treated as private: checked, never
+// stored, never shown to a moderator. Switch Argus off for any site from its toolbar panel.
 //
 //   clean       → posts, as if nothing happened
 //   rude        → blocked; reason + a better way to say it ([Use this] posts that)
@@ -10,7 +17,10 @@
 (() => {
   if (window.__argusLoaded) return;
   window.__argusLoaded = true;
+  // ARGUS's own pages (/moderator and the rest) do their own checking.
+  if (document.querySelector('meta[name="argus-page"]')) return;
 
+  const GENERIC = 'form:has(textarea), form:has([contenteditable="true"])';
   // One block per site: the container that holds one comment box and its button, and
   // whether a plain Enter sends (otherwise only Ctrl/Cmd+Enter does).
   //   private:      the whole site is private messages (WhatsApp).
@@ -24,11 +34,35 @@
     // box by proximity: the nearest area holding both a text box and a Post/Send button.
     // DMs: the /direct/ pages, and the pop-up chat on any page (its box is labelled "Message").
     instagram: { composer: 'form:has(textarea), form:has([contenteditable="true"])', enterSends: true, byProximity: true, privatePaths: /^\/direct\//, privateBox: /^message/i },
-    whatsapp: { composer: 'footer:has([contenteditable="true"])', enterSends: true, private: true },
+    // WhatsApp redraws its layout now and then: if the footer isn't there, the box is found by
+    // proximity, or as a box on its own (Enter sends; the Send arrow only appears once you type).
+    whatsapp: { composer: 'footer:has([contenteditable="true"])', enterSends: true, private: true, byProximity: true, anyBox: true },
+    // These are found by proximity (the nearest area with a text box and a send-type button),
+    // because their markup changes often. anyBox: the box has no button (Enter is the only way
+    // to send), so the box's own container is used.
+    x: { composer: GENERIC, enterSends: false, byProximity: true, privatePaths: /^\/(?:messages|i\/chat)/ },
+    facebook: { composer: GENERIC, enterSends: true, byProximity: true, anyBox: true, privatePaths: /^\/messages/ },
+    messenger: { composer: GENERIC, enterSends: true, byProximity: true, anyBox: true, private: true },
+    linkedin: { composer: GENERIC, enterSends: false, byProximity: true, privatePaths: /^\/messaging/ },
+    discord: { composer: GENERIC, enterSends: true, byProximity: true, anyBox: true, private: true },
+    telegram: { composer: GENERIC, enterSends: true, byProximity: true, anyBox: true, private: true },
+    gmail: { composer: GENERIC, enterSends: false, byProximity: true, private: true },
+    // Every other site: a "Send"/"Post"/"Reply"/"Comment" button or Ctrl+Enter is checked; a
+    // plain Enter is left alone (on most sites it's a new line). If the check can't run, the
+    // writer may send anyway: Argus shouldn't lock someone out of a site it doesn't know.
+    web: { composer: GENERIC, enterSends: false, byProximity: true, private: true, generic: true },
   };
-  const detectSite = (h) =>
-    h.includes('youtube') ? 'youtube' : h.includes('reddit') ? 'reddit' : h.includes('instagram') ? 'instagram' : h.includes('whatsapp') ? 'whatsapp' : null;
-  const SITE = window.__ARGUS_SITE || detectSite(location.hostname);
+  const HOSTS = [
+    [/(^|\.)youtube\.com$/, 'youtube'], [/(^|\.)reddit\.com$/, 'reddit'], [/(^|\.)instagram\.com$/, 'instagram'],
+    [/^web\.whatsapp\.com$/, 'whatsapp'], [/(^|\.)(x|twitter)\.com$/, 'x'], [/(^|\.)messenger\.com$/, 'messenger'],
+    [/(^|\.)facebook\.com$/, 'facebook'], [/(^|\.)linkedin\.com$/, 'linkedin'], [/(^|\.)discord\.com$/, 'discord'],
+    [/^web\.telegram\.org$/, 'telegram'], [/^mail\.google\.com$/, 'gmail'],
+  ];
+  const detectSite = (h) => (HOSTS.find(([re]) => re.test(h)) || [null, /^https?:$/.test(location.protocol) ? 'web' : null])[1];
+  // The ARGUS server's demo pages (/demo/...) say which site they stand in for, so the demo
+  // behaves like the real thing. Only honoured on this computer.
+  const DEMO = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) ? document.querySelector('meta[name="argus-demo-site"]')?.content : null;
+  const SITE = window.__ARGUS_SITE || DEMO || detectSite(location.hostname);
   const CONF = SITES[SITE];
   if (!CONF) return;
   // Shows in the page's DevTools Console (filter: Argus) — so a writer can tell us what they see.
@@ -36,22 +70,35 @@
   // Private messages: by the page (checked on each use — Instagram is a single-page app) or
   // by the box itself. Defaults to the box being watched.
   const boxName = (el) => (el.getAttribute('aria-label') || el.getAttribute('aria-placeholder') || el.getAttribute('placeholder') || '').trim();
+  // Off for this site? (the toolbar panel's switch). Search boxes are never checked.
+  let siteOff = false;
+  const SEARCH = '[role="searchbox"], [aria-label*="search" i], [placeholder*="search" i], [type="search"]';
   const isPrivate = (editor = live && live.editor) =>
     !!CONF.private || !!CONF.privatePaths?.test(location.pathname) || (!!CONF.privateBox && !!editor && CONF.privateBox.test(boxName(editor)));
   // The writer's switch for private messages ("messages"; older versions saved it as "whatsapp").
-  let messagesOn = false;
+  // On unless the writer turned it off: messages are checked but never stored.
+  let messagesOn = true;
   chrome.storage?.sync
-    ?.get(['messages', 'whatsapp'])
-    .then((v) => (messagesOn = v.messages === true || v.whatsapp === true))
+    ?.get(['messages', 'offSites'])
+    .then((v) => {
+      messagesOn = v.messages !== false;
+      siteOff = (v.offSites || []).includes(location.hostname);
+    })
     .catch(() => {});
   chrome.storage?.onChanged?.addListener((ch) => {
-    if (ch.messages) messagesOn = ch.messages.newValue === true;
+    if (ch.messages) messagesOn = ch.messages.newValue !== false;
+    if (ch.offSites) { siteOff = (ch.offSites.newValue || []).includes(location.hostname); if (siteOff) { setButtonBlocked(null, false); badge.hidden = true; live = null; } }
   });
-  const active = (editor) => !isPrivate(editor) || messagesOn;
-  // What the server is told this is: private pages are reported as such, so they're never stored.
-  const siteForServer = (editor) => (isPrivate(editor) && SITE === 'instagram' ? 'instagram_dm' : SITE);
-  // Buttons that publish. Matched on the visible label or aria-label.
-  const SUBMIT_LABEL = /^(comment|reply|save|post|send)$/i;
+  const active = (editor = live && live.editor) =>
+    !siteOff && !(editor && editor.matches && editor.matches(SEARCH)) && (!isPrivate(editor) || messagesOn);
+  // What the server is told this is. Private pages are reported as private, so they're never stored.
+  const siteForServer = (editor) =>
+    !isPrivate(editor) ? SITE : SITE === 'instagram' ? 'instagram_dm' : SITE === 'whatsapp' ? 'whatsapp' : 'private';
+  // Buttons that publish. Matched on the visible label or aria-label. ("Save" only on the
+  // sites that use it for comments; elsewhere it usually saves a draft or a setting.)
+  const SUBMIT_LABEL = CONF.generic || !['youtube', 'reddit'].includes(SITE)
+    ? /^(comment|reply|post|send|tweet|publish|(?:post|add|submit|send) (?:a )?(?:comment|reply|message)|post reply|send now)$/i
+    : /^(comment|reply|save|post|send)$/i;
   // If we can't read the text inside one of this site's boxes, we block rather than let
   // an unchecked comment through (fail closed).
   const SITE_COMPOSER = CONF.composer;
@@ -91,10 +138,18 @@
 
   function composerIn(path) {
     const known = asElements(path).find((el) => el.matches(COMPOSER));
+    // On sites found by proximity, a plain form holding a text box counts as the site's own too.
+    if (known && CONF.byProximity && editorIn(known)) foundByProximity.add(known);
     if (known || !CONF.byProximity) return known || null;
-    const near = composerNear(path);
+    const near = composerNear(path) || (CONF.generic && chatBox(path) ? chatContainer(path) : null);
     if (near) foundByProximity.add(near);
     return near;
+  }
+
+  // A chat box with no Send button on a site Argus doesn't know: its own container.
+  function chatContainer(path) {
+    const editor = asElements(path).find((el) => el.matches(EDITOR));
+    return editor ? editor.closest('form') || editor.parentElement : null;
   }
 
   // From the text box being typed in (or the Post button being clicked), walk outwards to
@@ -105,10 +160,12 @@
     );
     let el = start ? start.parentElement || start.getRootNode()?.host : null;
     for (let depth = 0; el && depth < 12; depth++) {
-      if (el === document.body) return null;
+      if (el === document.body) break;
       if (editorIn(el) && buttonIn(el)) return el;
       el = el.parentElement || el.getRootNode()?.host || null;
     }
+    // Chat boxes with no Send button (Enter sends): the box's own container.
+    if (CONF.anyBox && start && start.matches(EDITOR)) return start.closest('form') || start.parentElement;
     return null;
   }
 
@@ -155,6 +212,30 @@
           ? document.querySelector('shreddit-post')?.getAttribute('post-title') || pick('h1') || document.title
           : pick('h1') || document.title;
     return (t || '').slice(0, 300);
+  }
+
+  // Context Memory: which post the comment replies to (its ID) and what it says (title + text).
+  // The server summarises each post once and reuses that for every later comment on it.
+  // Never sent for private messages.
+  function postInfo(editor) {
+    if (isPrivate(editor)) return undefined;
+    const pick = (sel) => (document.querySelector(sel)?.innerText || document.querySelector(sel)?.textContent || '').trim();
+    const path = location.pathname;
+    let id = '', title = '', text = '';
+    if (SITE === 'youtube') {
+      id = new URLSearchParams(location.search).get('v') || (path.match(/\/shorts\/([\w-]+)/) || [])[1] || '';
+      title = replyingTo(editor) || '';
+      text = pick('#description-inline-expander') || pick('#description') || '';
+    } else if (SITE === 'reddit') {
+      id = (path.match(/\/comments\/(\w+)/) || [])[1] || '';
+      title = replyingTo(editor) || '';
+      text = pick('shreddit-post [slot="text-body"]') || pick('[data-test-id="post-content"]') || '';
+    } else if (SITE === 'instagram') {
+      id = (path.match(/\/(?:p|reel|reels)\/([\w-]+)/) || [])[1] || '';
+      text = pick('article h1') || pick('h1') || '';
+    }
+    if (!id || (!title && !text)) return undefined;
+    return { id, title: title.slice(0, 300), text: text.slice(0, 1500) };
   }
 
   // Puts the text in the box. Resolves true only once the box really shows it.
@@ -299,7 +380,15 @@
   function postNow(composer, button, text) {
     cleared.set(composer, { text, until: Date.now() + 5000 });
     hide();
-    (button && button.isConnected ? button : buttonIn(composer))?.click();
+    const b = button && button.isConnected ? button : buttonIn(composer);
+    if (b) return b.click();
+    // No button (Discord, Telegram…): press Enter in the box, as the writer did.
+    const editor = editorIn(composer);
+    if (!editor) return;
+    editor.focus();
+    for (const type of ['keydown', 'keypress', 'keyup']) {
+      editor.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true }));
+    }
   }
 
   function editIt(editor) {
@@ -379,13 +468,18 @@
     }
   }
 
+  // Shows which post context the verdict was judged with (transparency).
+  const contextLine = (r) => r && r.context
+    ? `<div class="muted">Judged with this post's context: ${esc(r.context.topic)} (${esc(r.context.sensitivity)} sensitivity)${r.context.reused ? ', reused from memory' : ''}.${r.relevance === 'off_topic' ? ' It also seems off-topic for this post.' : ''}</div>`
+    : '';
+
   async function check(composer, button, editor, text) {
     if (busy.has(composer)) return;
     busy.add(composer);
     show('', '<div class="title">Checking your comment…</div>');
     let r;
     try {
-      r = await chrome.runtime.sendMessage({ type: 'check', text, site: siteForServer(editor), replyingTo: replyingTo(editor) });
+      r = await chrome.runtime.sendMessage({ type: 'check', text, site: siteForServer(editor), replyingTo: replyingTo(editor), post: postInfo(editor) });
     } catch (e) {
       r = { error: whyUnreachable(e) };
     } finally {
@@ -393,7 +487,7 @@
     }
     if (!r || r.error || r.verdict === 'unavailable') {
       const why = whyUnreachable(r && (r.error || r.reason));
-      r = { allowed: false, verdict: 'unavailable', reason: /posted/i.test(why) ? why : `${why} It hasn't been posted.` };
+      r = { allowed: false, verdict: 'unavailable', reason: /posted|sent/i.test(why) ? why : `${why} It hasn't been ${isPrivate(editor) ? 'sent' : 'posted'}.` };
     }
     // The writer changed the text while we were checking: start over on their next click.
     if (textOf(editor) !== text) return hide();
@@ -407,7 +501,7 @@
         : `<div class="reason">${isPrivate(editor) ? 'Try saying what upset you, without attacking the person.' : 'Try saying how you feel about the video or post, not the person.'}</div>`;
       return show(
         'warn',
-        `${pill(r.label)}<div class="title">Not posted yet</div><div class="reason">${esc(r.reason)}</div>${argus}${pattern}
+        `${pill(r.label)}<div class="title">${isPrivate(editor) ? 'Not sent yet' : 'Not posted yet'}</div><div class="reason">${esc(r.reason)}</div>${contextLine(r)}${argus}${pattern}
          <div class="buttons">${r.suggestion ? '<button class="primary" data-act="use">Use this</button>' : ''}<button data-act="edit">Edit</button></div>`,
         {
           use: async () => {
@@ -423,7 +517,7 @@
     if (r.verdict === 'severe') {
       return show(
         'danger',
-        `${pill(r.label)}<div class="title">This can't be posted</div><div class="reason">${esc(r.reason)}</div>${pattern}
+        `${pill(r.label)}<div class="title">This can't be ${isPrivate(editor) ? 'sent' : 'posted'}</div><div class="reason">${esc(r.reason)}</div>${contextLine(r)}${pattern}
          <div class="buttons"><button class="primary" data-act="edit">Edit my ${isPrivate(editor) ? 'message' : 'comment'}</button>${isPrivate(editor) ? '' : '<span class="muted">A moderator can see this.</span>'}</div>`,
         { edit: () => editIt(editor) }
       );
@@ -440,11 +534,13 @@
       );
     }
 
+    // On the sites Argus knows, nothing goes out unchecked. On any other site the writer may send
+    // anyway, so Argus never locks someone out of a site it doesn't know.
     return show(
       'warn',
       `<div class="title">Couldn't check right now</div><div class="reason">${esc(r.reason)}</div>
-       <div class="buttons"><button class="primary" data-act="retry">Try again</button><button class="close" data-act="close">Close</button></div>`,
-      { retry: () => check(composer, button, editor, textOf(editor)) }
+       <div class="buttons"><button class="primary" data-act="retry">Try again</button>${CONF.generic ? '<button data-act="anyway">Send anyway</button>' : ''}<button class="close" data-act="close">Close</button></div>`,
+      { retry: () => check(composer, button, editor, textOf(editor)), anyway: () => postNow(composer, button, text) }
     );
   }
 
@@ -495,7 +591,7 @@
   const LIVE_MIN_CHARS = 4;
   const LIVE_PER_MINUTE = 6;
   const BADGE_TEXT = {
-    idle: 'Argus checks your comment when you pause typing',
+    idle: 'Argus checks what you write when you pause typing',
     checking: 'Checking…',
     clean: 'Looks good',
     rude: 'Could come across as rude — click for a better way to say it',
@@ -559,7 +655,7 @@
 
   function setBadge(state) {
     badge.dataset.state = state;
-    badge.textContent = state === 'clean' ? '✓' : state === 'rude' || state === 'severe' || state === 'unsure' ? '!' : 'R';
+    badge.textContent = state === 'clean' ? '✓' : state === 'rude' || state === 'severe' || state === 'unsure' ? '!' : 'A'; // A for ARGUS while idle or checking
     badge.title = state === 'unsure' && isPrivate() ? 'Not sure how this reads — try rephrasing it'
       : state === 'unavailable' && liveError ? `${liveError} It will be checked when you ${isPrivate() ? 'send' : 'post'} it.`
       : BADGE_TEXT[state] || BADGE_TEXT.idle;
@@ -609,7 +705,7 @@
     setBadge('checking');
     let r;
     try {
-      r = await chrome.runtime.sendMessage({ type: 'peek', text });
+      r = await chrome.runtime.sendMessage({ type: 'peek', text, site: SITE, post: postInfo() });
     } catch (e) {
       r = { error: whyUnreachable(e) };
     } finally {
@@ -671,14 +767,14 @@
     });
     let s;
     try {
-      s = await chrome.runtime.sendMessage({ type: 'suggest', text, replyingTo: replyingTo() });
+      s = await chrome.runtime.sendMessage({ type: 'suggest', text, replyingTo: replyingTo(), site: SITE, post: postInfo() });
     } catch {
       s = null;
     }
     // The writer moved on (kept typing, closed the card): drop the late answer.
     if (textOf(editor) !== text || card.hidden || cardKey !== key) return;
     if (!s || !s.suggestion) {
-      return open('warn', `${head}<div class="reason">Try saying how you feel about the video or post, not the person.</div><div class="buttons"><button class="primary" data-act="edit">Edit it myself</button></div>`, {
+      return open('warn', `${head}<div class="reason">${isPrivate() ? 'Try saying what upset you, without attacking the person' : 'Try saying how you feel about the video or post, not the perso'}n.</div><div class="buttons"><button class="primary" data-act="edit">Edit it myself</button></div>`, {
         edit: () => editIt(editor),
       });
     }
@@ -716,7 +812,7 @@
       lines.push(`${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}${a('slot') ? ' slot=' + a('slot') : ''}${el.matches(EDITOR) ? ' [editable]' : ''}${a('role') ? ' role=' + a('role') : ''}${a('aria-label') ? ` "${a('aria-label')}"` : ''}${el.shadowRoot ? ' (shadow)' : ''} buttons: ${buttons.join(' | ')}`);
       el = el.parentElement || el.getRootNode?.().host || null;
     }
-    console.info(`[Argus] didn't recognise this text box on ${SITE}. Its structure:\n${lines.join('\n')}`);
+    if (!CONF.generic) console.info(`[Argus] didn't recognise this text box on ${SITE}. Its structure:\n${lines.join('\n')}`);
   }
 
   window.addEventListener(
@@ -761,7 +857,18 @@
 
   // ---------- catching the submit ----------
 
+  // On a site Argus doesn't know, is this a chat box, where Enter sends? Its label says so
+  // ("Message #general", "Type a message", "Send a message", "Chat…"), and it's a rich-text box
+  // or a one-line text area. A blog's comment textarea keeps Enter as a new line.
+  const CHAT_LABEL = /^(?:(?:type|write|send|enter) (?:a |your )?message|message\b|chat\b|reply to\b|aa$)/i;
+  function chatBox(path) {
+    const editor = asElements(path).find((el) => el.matches(EDITOR));
+    if (!editor || !CHAT_LABEL.test(boxName(editor))) return false;
+    return !isField(editor) || Number(editor.getAttribute('rows') || 1) <= 1;
+  }
+
   function attempt(event, path, keyboard = false) {
+    if (siteOff) return;
     // The button we greyed out is always a submit, whatever it's called now.
     const onBlocked = !keyboard && blockedButton && path.includes(blockedButton);
     const button = keyboard ? null : onBlocked ? blockedButton : submitButtonIn(path);
@@ -811,9 +918,10 @@
     'keydown',
     (e) => {
       // Ctrl/Cmd+Enter everywhere; a plain Enter too on sites where Enter sends (Instagram,
-      // WhatsApp). Shift+Enter is a new line; Enter while composing (IME) is not a send.
+      // WhatsApp), and in chat-style boxes on any other site. Shift+Enter is a new line;
+      // Enter while composing (IME) is not a send.
       if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
-      if (e.ctrlKey || e.metaKey || CONF.enterSends) attempt(e, e.composedPath(), true);
+      if (e.ctrlKey || e.metaKey || CONF.enterSends || (CONF.generic && chatBox(e.composedPath()))) attempt(e, e.composedPath(), true);
     },
     true
   );

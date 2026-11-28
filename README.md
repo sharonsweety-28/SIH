@@ -10,7 +10,10 @@ ARGUS turns public YouTube comments into a privacy-aware dashboard and an eviden
 - **PDF report**.
 - **Comment moderator** (`ai-moderator-plugin/`, from the team's AI Moderator): checks a comment before it posts, suggests a better way to say a rude one, explains a harmful one, and sends unclear ones to a moderator. It uses NVIDIA Nemotron while Nebius credits last, then MiniMax.
 - **Argus Lens** (`lens/`, page at `/lens`): checks a photo or video for signs of AI generation and for harmful or private details, with the evidence outlined. It uses Meta's Muse Wonder and SAM 3.1, and stops ("Couldn't check") when the Meta credits are used up.
-- **Browser extension** (`extension/`): both checks on YouTube, Reddit and Instagram, using the ARGUS server. See [extension/README.md](extension/README.md).
+- **Browser extension** (`extension/`): both checks in any text box on any site (YouTube, Reddit, Instagram, WhatsApp, X and more), using the ARGUS server. See [extension/README.md](extension/README.md).
+- **Context Memory** (`lib/post-context.mjs`): the moderator summarises each post once and judges every comment in that post's context.
+- **Provenance & Identity** (`lib/provenance-registry.mjs`, `lib/identity.mjs`, `lib/trust-api.mjs`): creators register their work at `/register`; ARGUS signs it and recognises cropped, mirrored or re-graded copies. Verified accounts get signed credentials.
+- **Pages:** `/moderator` (try the moderator on sample posts), `/register`, `/admin` (reviewer queue, credentials, registry; the admin key is `ARGUS_ADMIN_SECRET`, or printed at start when unset), `/demo` (WhatsApp-, YouTube-, Instagram- and X-style demo pages). The demo video and the COMPUTE50 deck are in `demo/` and `ARGUS_COMPUTE50.*`.
 
 ## Run it
 

@@ -7,22 +7,37 @@ import {readLocal,saveLocal,upsert,restoreState} from './lib/storage.mjs';
 import {ServiceError} from './lib/providers.mjs';
 const restored=await restoreState(); // must run before any module reads runtime state
 if(restored)console.log(`Restored ${restored} state files from Supabase`);
-import {moderator,moderatorModel} from './lib/moderation.mjs';
-import {lens,lensStatus} from './lib/lens.mjs';
-import {createExtensionApi} from './lib/extension-api.mjs';
-import {createModeratorService,moderatorHandler} from './ai-moderator-plugin/src/index.mjs';
-import {redact} from './lib/privacy.mjs';
-import {chat} from './lib/chat.mjs';
-import {aggregate,civicEntities} from './lib/analytics.mjs';
-import {createAnalysisService} from './lib/analysis-service.mjs';
-import {reportPDF} from './lib/report.mjs';
+// Dynamic imports, so these modules read runtime state only after restoreState() above.
+const {moderator,moderatorModel,postContext}=await import('./lib/moderation.mjs');
+const {lens,lensStatus}=await import('./lib/lens.mjs');
+const {createExtensionApi}=await import('./lib/extension-api.mjs');
+const {createModeratorService,moderatorHandler}=await import('./ai-moderator-plugin/src/index.mjs');
+const {createSigner}=await import('./lib/signing.mjs');
+const {createIdentity}=await import('./lib/identity.mjs');
+const {createRegistry}=await import('./lib/provenance-registry.mjs');
+const {createTrustApi}=await import('./lib/trust-api.mjs');
+const {redact}=await import('./lib/privacy.mjs');
+const {chat}=await import('./lib/chat.mjs');
+const {civicEntities}=await import('./lib/analytics.mjs');
+const {createAnalysisService}=await import('./lib/analysis-service.mjs');
+const {reportPDF}=await import('./lib/report.mjs');
 const service=createAnalysisService();
+// One signing key for content registrations and identity credentials (lib/signing.mjs).
+// ARGUS_SIGNING_KEY may be written on one line with \n for the line breaks (as .env files need).
+const signer=createSigner({pem:env.ARGUS_SIGNING_KEY?env.ARGUS_SIGNING_KEY.replace(/\\n/g,'\n'):null,load:()=>readLocal('signing-key',null),save:v=>saveLocal('signing-key',v)});
+const identity=createIdentity({signer,store:{load:()=>readLocal('identity',null),save:v=>saveLocal('identity',v)}});
+const registry=createRegistry({signer,identity,store:{load:()=>readLocal('content-registry',[]),save:v=>saveLocal('content-registry',v)}});
+// The admin key opens /admin (reviewer queue, credentials). Locally a fresh one is printed at start
+// when none is set; a public deployment must set ARGUS_ADMIN_SECRET.
+const adminKey=env.ARGUS_ADMIN_SECRET||env.ARGUS_MODERATOR_SECRET||(server.isPublic?null:crypto.randomBytes(9).toString('base64url'));
+// Provenance & Ownership and Identity routes: /api/provenance/*, /api/identity/*, /api/admin/*.
+const trustApi=createTrustApi({registry,identity,signer,adminKey});
 // Writing moderator (ai-moderator-plugin/): decisions are kept locally and mirrored to Supabase.
 const plugin=createModeratorService({moderator,decisions:readLocal('moderation',[]),persist:async(item,decisions)=>{let storage;try{await upsert('moderation_logs',[{id:item.id,created_at:item.created_at,payload:item}],'id');storage='Supabase + local';}catch{storage='Local only - cloud sync needed';}saveLocal('moderation',decisions.slice(0,300));return storage;}});
-// Plugin routes under /api/plugin: preview, check, accept, ask, status, decisions (+ queue and resolve when ARGUS_MODERATOR_SECRET is set).
-const pluginRoutes=moderatorHandler(plugin,{base:'/api/plugin',moderatorSecret:env.ARGUS_MODERATOR_SECRET||null});
-// Browser extension routes (/api/ext/*: comment moderator, /api/lens/*: Argus Lens images and videos).
-const extensionApi=createExtensionApi({plugin,moderator,lens});
+// Plugin routes under /api/plugin: preview, check, accept, ask, status, decisions (+ queue and resolve with the admin key).
+const pluginRoutes=moderatorHandler(plugin,{base:'/api/plugin',moderatorSecret:adminKey});
+// Browser extension routes (/api/ext/*: comment moderator with Context Memory, /api/lens/*: Argus Lens images and videos).
+const extensionApi=createExtensionApi({plugin,moderator,lens,postContext});
 // Local: only localhost. Public (Render): its hostname, behind HTTP Basic Auth.
 const localHosts=[`localhost:${settings.port}`,`127.0.0.1:${settings.port}`];
 const allowedHost=h=>localHosts.includes(h)||server.hosts.includes(String(h||'').toLowerCase().replace(/:\d+$/,''));
@@ -43,7 +58,7 @@ const filters=url=>Object.fromEntries(['run','from','to','group'].map(k=>[k,url.
 async function api(req,res,url){
   const route=url.pathname;
   if(req.method==='GET'){
-    if(route==='/api/health'||route==='/api/ingest/status')return json(res,{ok:true,running:service.status().busy,ingest:service.status().job,supabase_configured:!!settings.supabaseKey,minimax_configured:!!settings.miniKey,moderator_model:moderatorModel(),lens:lensStatus()});
+    if(route==='/api/health'||route==='/api/ingest/status')return json(res,{ok:true,running:service.status().busy,ingest:service.status().job,supabase_configured:!!settings.supabaseKey,minimax_configured:!!settings.miniKey,moderator_model:moderatorModel(),post_context:postContext.stats(),registry:{items:registry.size()},issuer:signer.id,lens:lensStatus()});
     if(route==='/api/analysis/runs'||route==='/api/analysis/status')return json(res,service.status());
     if(route==='/api/discovery/status')return json(res,service.discoveryStatus());
     if(route==='/api/channels'){const status=service.discoveryStatus();const run=url.searchParams.get('run');return json(res,{channels:run?service.view({run}).run.selection||[]:status.selection,stale:status.stale});}
@@ -87,13 +102,29 @@ const assets=new Map([['/plugin/moderator-widget.js',['ai-moderator-plugin/widge
 assets.set('/frontend/insights.css',['frontend/insights.css','text/css']);
 // Argus Lens page: check a photo or video file (also opened from the extension's toolbar panel).
 assets.set('/lens',['lens/page/index.html','text/html']);assets.set('/lens/lens.js',['lens/page/lens.js','text/javascript']);
+// ARGUS extension pages: /moderator (try the comment moderator), /register (creators register their work),
+// /admin (reviewer queue, credentials, registry) and the demo pages standing in for WhatsApp, YouTube, Instagram and X.
+for(const [route,file,type] of [
+  ['/phash.js','extension/phash.js','text/javascript'],
+  ['/register','pages/register.html','text/html'],['/register.js','pages/register.js','text/javascript'],
+  ['/admin','pages/admin.html','text/html'],['/admin.js','pages/admin.js','text/javascript'],
+  ['/moderator','pages/moderator.html','text/html'],['/moderator.js','pages/moderator.js','text/javascript'],
+  ['/demo','pages/demo/index.html','text/html'],['/demo/whatsapp','pages/demo/whatsapp.html','text/html'],
+  ['/demo/youtube','pages/demo/youtube.html','text/html'],['/demo/instagram','pages/demo/instagram.html','text/html'],
+  ['/demo/x','pages/demo/x.html','text/html'],['/demo/demo.js','pages/demo/demo.js','text/javascript'],['/demo/youtube.js','pages/demo/youtube.js','text/javascript'],
+  ['/pages.css','pages/pages.css','text/css'],
+])assets.set(route,[file,type]);
+// These pages show the user's own files (blob: URLs), remote post images and the Inter web font.
+const pageCsp="default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; connect-src 'self' blob: data:; img-src 'self' data: blob: https:; media-src 'self' blob: data:; frame-ancestors 'none'";
+const dashboardCsp="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
+const usesPageCsp=p=>/^\/(lens|register|admin|moderator|demo)(\/|$)/.test(p);
 http.createServer(async(req,res)=>{
   try{
     if(req.url==='/healthz')return json(res,{ok:true}); // Render health check, no data
     if(!allowedHost(req.headers.host))return json(res,{error:'Invalid host'},403);
     // The browser extension (extension/) may call only its own routes. With ARGUS_EXTENSION_KEY set it must
     // send that key, which also lets it past the password on a public deployment.
-    const extRoute=/^\/api\/(?:ext|lens)\//.test(req.url),fromExtension=String(req.headers.origin||'').startsWith('chrome-extension://');
+    const extRoute=/^\/api\/(?:ext\/|lens\/|provenance\/(?:match|item)|identity\/(?:lookup|issuer))/.test(req.url),fromExtension=String(req.headers.origin||'').startsWith('chrome-extension://');
     const extKeyOk=!!env.ARGUS_EXTENSION_KEY&&same(req.headers['x-extension-key']||'',env.ARGUS_EXTENSION_KEY);
     if(extRoute&&fromExtension&&env.ARGUS_EXTENSION_KEY&&!extKeyOk)return json(res,{error:"This extension isn't set up for this server. Add the extension key in its settings."},401);
     if(req.headers.origin&&!(extRoute&&fromExtension)&&!allowedOrigin(req.headers.origin,req.headers.host))return json(res,{error:'Cross-origin requests are not allowed'},403);
@@ -101,14 +132,20 @@ http.createServer(async(req,res)=>{
     const url=new URL(req.url,`http://127.0.0.1:${settings.port}`);
     if(url.pathname.startsWith('/api/plugin/'))return await pluginRoutes(req,res);
     if(await extensionApi(req,res,url))return;
+    if(await trustApi(req,res,url))return;
     const sample=url.pathname.match(/^\/lens\/samples\/([a-z-]+\.(webp|mp4))$/);
     if(sample&&req.method==='GET'&&fs.existsSync(path.join(ROOT,'lens/page/samples',sample[1]))){res.writeHead(200,{'Content-Type':sample[2]==='mp4'?'video/mp4':'image/webp','Cache-Control':'max-age=3600','X-Content-Type-Options':'nosniff'});res.end(fs.readFileSync(path.join(ROOT,'lens/page/samples',sample[1])));return;}
-    if(url.pathname.startsWith('/api/')||url.pathname.startsWith('/moderate'))return await api(req,res,url);
-    const asset=assets.get(url.pathname);if(!asset||req.method!=='GET')return json(res,{error:'Not found'},404);
-    // The Lens page shows the user's own files (blob: URLs) and uses the Inter web font.
-    const csp=url.pathname==='/lens'?"default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; connect-src 'self' blob: data:; img-src 'self' data: blob:; media-src 'self' blob: data:; frame-ancestors 'none'":"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
-    res.writeHead(200,{'Content-Type':asset[1]+'; charset=utf-8','Cache-Control':'no-cache','X-Content-Type-Options':'nosniff','Content-Security-Policy':csp});res.end(fs.readFileSync(path.join(ROOT,asset[0])));
+    // Demo images (demo/assets) for the demo pages and the recording.
+    const demoAsset=url.pathname.match(/^\/demo\/assets\/([\w-]+\.(jpg|webp|png))$/);
+    if(demoAsset&&req.method==='GET'&&fs.existsSync(path.join(ROOT,'demo/assets',demoAsset[1]))){res.writeHead(200,{'Content-Type':demoAsset[2]==='jpg'?'image/jpeg':'image/'+demoAsset[2],'Cache-Control':'max-age=3600','X-Content-Type-Options':'nosniff'});res.end(fs.readFileSync(path.join(ROOT,'demo/assets',demoAsset[1])));return;}
+    // The Instagram-style demo post lives at /demo/instagram/p/<id>/ like a real post, so ARGUS reads its post ID.
+    if(/^\/demo\/instagram(\/p\/[\w-]+\/?)?$/.test(url.pathname)&&url.pathname!=='/demo/instagram/p/DEMOcafe01/'){res.writeHead(302,{Location:'/demo/instagram/p/DEMOcafe01/'});res.end();return;}
+    // '/moderate' and '/moderate/...' only, so the /moderator page is not caught here.
+    if(url.pathname.startsWith('/api/')||url.pathname==='/moderate'||url.pathname.startsWith('/moderate/'))return await api(req,res,url);
+    const page=url.pathname==='/demo/instagram/p/DEMOcafe01/'?'/demo/instagram':url.pathname;
+    const asset=assets.get(page);if(!asset||req.method!=='GET')return json(res,{error:'Not found'},404);
+    res.writeHead(200,{'Content-Type':asset[1]+'; charset=utf-8','Cache-Control':'no-cache','X-Content-Type-Options':'nosniff','Content-Security-Policy':usesPageCsp(page)?pageCsp:dashboardCsp});res.end(fs.readFileSync(path.join(ROOT,asset[0])));
   }catch(error){json(res,{error:error.status?error.message:'Operation failed. Check service availability and retry.'},error.status||500);}
-}).listen(settings.port,server.host,()=>{console.log(`ARGUS listening on ${server.host}:${settings.port}${server.isPublic?' (public, password '+(server.password?'set':'MISSING')+')':''}`);});
+}).listen(settings.port,server.host,()=>{console.log(`ARGUS listening on ${server.host}:${settings.port}${server.isPublic?' (public, password '+(server.password?'set':'MISSING')+')':''}`);if(adminKey&&!env.ARGUS_ADMIN_SECRET&&!env.ARGUS_MODERATOR_SECRET)console.log(`Admin key for http://localhost:${settings.port}/admin this run: ${adminKey}`);else if(!adminKey)console.log('Set ARGUS_ADMIN_SECRET to use /admin.');});
 // First automatic check after 30 s, so a request made right after startup is not blocked by a background refresh.
 setInterval(()=>service.tick(),30000).unref();

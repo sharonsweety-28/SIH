@@ -14,10 +14,12 @@ const SAMPLES = path.join(HERE, '..', '..', 'lens', 'page', 'samples');
 const FILES = {
   '/': ['fixtures.html', 'text/html'],
   '/social': ['social.html', 'text/html'],
+  '/anywhere': ['anywhere.html', 'text/html'], // Gmail, Discord, X, a blog, a login form, a search box
   '/direct/t/test': ['social.html', 'text/html'], // an Instagram-messages-like path
   '/content.js': ['../moderator.js', 'text/javascript'],
   '/test': ['feed.html', 'text/html'],
   '/ext/content.js': ['../lens.js', 'text/javascript'],
+  '/phash.js': ['../phash.js', 'text/javascript'], // the image fingerprint, for registered-work matches
 };
 const API = (process.env.ARGUS_API || 'http://localhost:8787').replace(/\/$/, '');
 const port = Number(process.env.PORT || 8792);
